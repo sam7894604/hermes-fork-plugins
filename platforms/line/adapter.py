@@ -803,6 +803,6 @@ class _OverrideContext:
 
 def register(ctx) -> None:
     """Plugin entry point: upstream's registration with this adapter, plus the ``line_whitelist`` tool."""
-    _base.register(_OverrideContext(ctx, adapter_factory=lambda cfg: LineAdapter(cfg)))
+    _base.register(_OverrideContext(ctx, adapter_factory=lambda cfg: LineAdapter(cfg), group_allowed_chats_env="LINE_ALLOWED_GROUPS"))
     from .line_whitelist_tool import register_tool
     register_tool(ctx)
