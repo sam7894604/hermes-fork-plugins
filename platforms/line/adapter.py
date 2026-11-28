@@ -336,6 +336,11 @@ class LineAdapter(_base.LineAdapter):
             logger.info("LINE: lifecycle event %s from %s", event_type, source)
             if not authorized:
                 await self._maybe_notify_new_source(source)
+        elif event_type in {"memberJoined", "memberLeft"}:
+            # The only way a non-verified LINE account learns a member's userId before they speak (the
+            # member-list API is verified/premium only). Recorded for whitelisted chats only.
+            if authorized:
+                await self._record_member_event(event, joined=event_type == "memberJoined")
         elif event_type in {"unfollow", "leave"}:
             logger.info("LINE: lifecycle event %s from %s", event_type, source)
         else:
@@ -390,6 +395,7 @@ class LineAdapter(_base.LineAdapter):
                         chat_id=chat_id, chat_type=chat_type, user_id=user_id, reply_token=reply_token,
                         attempt_text="", dm=False)
                 return
+            await self._remember_member(chat_type, chat_id, source.get("userId"))
             if not self._member_may_talk(chat_type, chat_id, source.get("userId")):
                 # Group restricted to listed members and this sender is not one of them: their messages
                 # stay passive context (so the bot still sees the whole conversation), never a trigger.
@@ -576,6 +582,33 @@ class LineAdapter(_base.LineAdapter):
                     f"目前可對話的成員 {len(members)} 位（管理員一律可對話）；"
                     f"「@我 {CMD_OPEN_CHAT}」可恢復全員。" + missing_note)
         return "⚠️ 不認得的指令。"
+
+    async def _record_member_event(self, event: Dict[str, Any], *, joined: bool) -> None:
+        chat_id, chat_type = _base._resolve_chat(event.get("source") or {})
+        block = (event.get("joined") if joined else event.get("left")) or {}
+        for member in block.get("members") or []:
+            uid = (member or {}).get("userId")
+            if not uid:
+                continue
+            if joined:
+                await self._remember_member(chat_type, chat_id, uid)
+            elif self._whitelist is not None:
+                try:
+                    self._whitelist.forget_known_member(chat_type, chat_id, uid)
+                except Exception:
+                    logger.debug("LINE: forget_known_member failed", exc_info=True)
+
+    async def _remember_member(self, chat_type: str, chat_id: str, raw_user_id: Optional[str]) -> None:
+        """Best-effort: record a group/room member's userId + display name (new ids only)."""
+        if chat_type not in {"group", "room"} or not raw_user_id or self._whitelist is None:
+            return
+        try:
+            if raw_user_id in self._whitelist.known_members(chat_type, chat_id):
+                return
+            name = await self._resolve_name(chat_id, chat_type, raw_user_id) or ""
+            self._whitelist.record_known_member(chat_type, chat_id, raw_user_id, name=name)
+        except Exception:
+            logger.debug("LINE: record_known_member failed", exc_info=True)
 
     def _member_may_talk(self, chat_type: str, chat_id: str, raw_user_id: Optional[str]) -> bool:
         """Member-mode check for an already authorized group/room (``"all"`` mode → True).
