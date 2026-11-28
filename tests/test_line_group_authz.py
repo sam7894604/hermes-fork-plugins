@@ -131,6 +131,53 @@ class TestWholeGroupGrant:
         assert source is not None
         assert _runner()._is_user_authorized(source) is True
 
+    async def test_members_mode_admits_listed_member_and_admin_only(self, line_entry, monkeypatch):
+        monkeypatch.setenv("LINE_ALLOWED_USERS", "Uadmin")
+        store = _store({"whitelist": {"groups": ["Cstore"]}, "admins": ["Uboss"]})
+        store.add_chat_members("group", "Cstore", ["Ufriend"])
+        ad = _adapter(store)
+        assert await _forwarded_source(ad, _group_msg("Cstore", "Ufriend")) is not None
+        ad.handle_message.reset_mock()
+        assert await _forwarded_source(ad, _group_msg("Cstore", "Uboss")) is not None
+        ad.handle_message.reset_mock()
+        assert await _forwarded_source(ad, _group_msg("Cstore", "Ustranger")) is None
+
+    async def test_members_mode_applies_to_env_listed_groups_too(self, line_entry, monkeypatch):
+        monkeypatch.setenv("LINE_ALLOWED_GROUPS", "Cenv")
+        store = _store({})
+        store.add_chat_members("group", "Cenv", ["Ufriend"])
+        ad = _adapter(store)
+        ad.allowed_groups = {"Cenv"}
+        assert await _forwarded_source(ad, _group_msg("Cenv", "Ustranger")) is None
+
+    async def test_members_mode_refuses_sender_without_user_id(self, line_entry):
+        store = _store({"whitelist": {"groups": ["Cstore"]}})
+        store.add_chat_members("group", "Cstore", ["Ufriend"])
+        ad = _adapter(store)
+        event = _group_msg("Cstore", "Ufriend")
+        del event["source"]["userId"]  # LINE omits it for non-iOS/Android senders
+        assert await _forwarded_source(ad, event) is None
+
+    async def test_non_member_is_still_observed(self, line_entry):
+        store = _store({"whitelist": {"groups": ["Cstore"]}})
+        store.add_chat_members("group", "Cstore", ["Ufriend"])
+        ad = _adapter(store)
+        ad._observe_record = AsyncMock()
+        assert await _forwarded_source(ad, _group_msg("Cstore", "Ustranger")) is None
+        ad._observe_record.assert_awaited_once()
+
+    async def test_reauthorize_uses_the_same_member_verdict(self, line_entry):
+        store = _store({"whitelist": {"groups": ["Cstore"]}})
+        ad = _adapter(store)
+        member = ad.build_source(chat_id="Cstore", chat_type="group", user_id="Ufriend")
+        stranger = ad.build_source(chat_id="Cstore", chat_type="group", user_id="Ustranger")
+        assert await ad.reauthorize_native_roles(stranger) is True  # "all" mode
+        store.add_chat_members("group", "Cstore", ["Ufriend"])
+        assert await ad.reauthorize_native_roles(member) is True
+        assert await ad.reauthorize_native_roles(stranger) is False
+        store.remove_chat_members("group", "Cstore", ["Ufriend"])
+        assert await ad.reauthorize_native_roles(member) is False  # emptied list never means "everyone"
+
     async def test_group_grant_does_not_leak_into_dm(self, line_entry, monkeypatch):
         monkeypatch.setenv("LINE_ALLOWED_USERS", "Uadmin")
         ad = _adapter(_store({"whitelist": {"groups": ["Cstore"]}}))
