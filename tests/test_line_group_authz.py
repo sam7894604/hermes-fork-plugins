@@ -184,3 +184,40 @@ class TestWholeGroupGrant:
         dm = {"type": "message", "replyToken": "rt", "message": {"type": "text", "id": "d1", "text": "hi"},
               "source": {"type": "user", "userId": "Ufriend"}}
         assert await _forwarded_source(ad, dm) is None
+
+
+@pytest.mark.asyncio
+class TestKnownMembers:
+    async def test_member_joined_records_user_id_without_them_speaking(self, line_entry):
+        store = _store({"whitelist": {"groups": ["Cstore"]}})
+        ad = _adapter(store)
+        ad._resolve_name = AsyncMock(return_value="小明")
+        await ad._dispatch_event({"type": "memberJoined", "replyToken": "rt",
+                                  "source": {"type": "group", "groupId": "Cstore"},
+                                  "joined": {"members": [{"type": "user", "userId": "Unew"}]}})
+        assert store.known_members("group", "Cstore")["Unew"]["name"] == "小明"
+        assert store.chat_mode("group", "Cstore") == "all"  # recording never changes who may talk
+        await ad._dispatch_event({"type": "memberLeft", "source": {"type": "group", "groupId": "Cstore"},
+                                  "left": {"members": [{"type": "user", "userId": "Unew"}]}})
+        assert "Unew" not in store.known_members("group", "Cstore")
+
+    async def test_unauthorized_group_members_are_not_recorded(self, line_entry):
+        store = _store({})
+        ad = _adapter(store)
+        ad._maybe_notify_new_source = AsyncMock()
+        await ad._dispatch_event({"type": "memberJoined", "source": {"type": "group", "groupId": "Cx"},
+                                  "joined": {"members": [{"type": "user", "userId": "Unew"}]}})
+        assert store.known_members("group", "Cx") == {}
+
+    async def test_speakers_are_recorded_once(self, line_entry):
+        store = _store({"whitelist": {"groups": ["Cstore"]}})
+        ad = _adapter(store)
+        ad._resolve_name = AsyncMock(return_value="Amy")
+        ad._observe_record = AsyncMock()
+        writes = []
+        original = store._write_field
+        store._write_field = lambda k, v: (writes.append(k), original(k, v))
+        await ad._dispatch_event(_group_msg("Cstore", "Uamy", text="hello", mention=False))
+        await ad._dispatch_event(_group_msg("Cstore", "Uamy", text="again", mention=False))
+        assert list(store.known_members("group", "Cstore")) == ["Uamy"]
+        assert writes.count("meta") == 1  # the second message does not rewrite config.yaml

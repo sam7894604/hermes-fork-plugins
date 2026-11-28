@@ -454,6 +454,41 @@ class WhitelistStore:
             "members", [str(m) for m in self._as_list(e.get("members")) if str(m) not in drop]))
         return self.chat_members(scope, chat_id)
 
+    def known_members(self, scope: str, chat_id: str) -> Dict[str, Any]:
+        """userId → ``{"name", "seen_at"}`` for members the bot has seen join or speak in this chat."""
+        if scope not in _MEMBER_SCOPES:
+            return {}
+        return self._as_dict(self._chat_meta(scope, chat_id).get("known_members"))
+
+    def record_known_member(self, scope: str, chat_id: str, user_id: str, *, name: str = "") -> bool:
+        """Remember a member's userId (and display name) so the Dashboard can offer them for members-only
+        mode before they ever talk to the bot. Writes only when the id is new or its name changed; returns
+        whether it wrote. Never changes who may talk."""
+        if scope not in _MEMBER_SCOPES or not user_id:
+            return False
+        current = self._as_dict(self.known_members(scope, chat_id).get(user_id))
+        if current and (not name or current.get("name") == name):
+            return False
+
+        def mutate(entry: Dict[str, Any]) -> None:
+            known = self._as_dict(entry.get("known_members"))
+            row = self._as_dict(known.get(user_id))
+            row.setdefault("seen_at", time.time())
+            if name:
+                row["name"] = name
+            known[user_id] = row
+            entry["known_members"] = known
+
+        self._update_chat_meta(scope, chat_id, mutate)
+        return True
+
+    def forget_known_member(self, scope: str, chat_id: str, user_id: str) -> bool:
+        """Drop a member who left the chat from ``known_members`` (the members-only list is untouched)."""
+        if user_id not in self.known_members(scope, chat_id):
+            return False
+        self._update_chat_meta(scope, chat_id, lambda e: self._as_dict(e.get("known_members")).pop(user_id, None))
+        return True
+
     def open_chat(self, scope: str, chat_id: str) -> None:
         """Back to ``"all"`` mode. The member list is kept so it can be re-applied later."""
         if scope not in _MEMBER_SCOPES:
