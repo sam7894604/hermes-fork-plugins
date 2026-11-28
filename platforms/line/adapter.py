@@ -117,6 +117,71 @@ def _bot_mentioned(msg: Dict[str, Any], bot_user_id: Optional[str]) -> bool:
     return False
 
 
+# In-chat admin commands (group/room only). The whole message, minus its @mentions, must be exactly one of
+# these — a sentence that merely contains the words ("不要授權本群") is an ordinary message.
+CMD_GRANT_CHAT = "授權本群"
+CMD_GRANT_MEMBERS = "授權"
+CMD_OPEN_CHAT = "開放全員"
+CMD_REVOKE_CHAT = "取消授權"
+_COMMANDS = {CMD_GRANT_CHAT: "grant_chat", CMD_OPEN_CHAT: "open_chat", CMD_REVOKE_CHAT: "revoke_chat"}
+
+
+def _mention_spans(text: str, mentionees: List[Dict[str, Any]]) -> Optional[List[Tuple[int, int]]]:
+    """``(start, end)`` code-point spans of every mention, or None when a span is missing/invalid.
+
+    LINE's ``index``/``length`` count UTF-16 code units (an emoji before a mention shifts them), so they
+    are mapped back through the UTF-16 encoding instead of being used as ``str`` indices directly."""
+    units = text.encode("utf-16-le")
+    spans = []
+    for m in mentionees:
+        index, length = m.get("index"), m.get("length")
+        if not isinstance(index, int) or not isinstance(length, int) or index < 0 or length <= 0:
+            return None
+        if (index + length) * 2 > len(units):
+            return None
+        start = len(units[: index * 2].decode("utf-16-le", errors="ignore"))
+        end = len(units[: (index + length) * 2].decode("utf-16-le", errors="ignore"))
+        spans.append((start, end))
+    return spans
+
+
+def parse_admin_command(msg: Dict[str, Any]) -> Optional[Tuple[str, List[Dict[str, str]]]]:
+    """Parse an in-chat admin command addressed to the bot.
+
+    Returns ``(action, targets)`` — ``action`` in {grant_chat, grant_members, open_chat, revoke_chat};
+    ``targets`` (grant_members only) are the @-mentioned users as ``{"user_id", "name"}`` (``user_id``
+    may be "" when LINE withheld it). None when the message is not a command: no @bot, not text, or any
+    text left over besides the command word and mentions."""
+    msg = msg or {}
+    if msg.get("type") != "text":
+        return None
+    text = msg.get("text", "") or ""
+    mentionees = [m for m in ((msg.get("mention") or {}).get("mentionees") or []) if isinstance(m, dict)]
+    if not any(m.get("isSelf") for m in mentionees):
+        return None
+    spans = _mention_spans(text, mentionees)
+    if spans is None:  # no usable spans: drop whitespace-separated "@name" tokens instead
+        rest = " ".join(tok for tok in text.split() if not tok.startswith("@"))
+        names = [""] * len(mentionees)
+    else:
+        keep, cursor, names = [], 0, []
+        for start, end in sorted(spans):
+            keep.append(text[cursor:start])
+            cursor = max(cursor, end)
+        keep.append(text[cursor:])
+        rest = " ".join("".join(keep).split())
+        names = [text[s:e].lstrip("@").strip() for s, e in spans]
+    rest = rest.strip()
+    if rest in _COMMANDS:
+        return _COMMANDS[rest], []
+    if rest != CMD_GRANT_MEMBERS:
+        return None
+    targets = [{"user_id": str(m.get("userId") or ""), "name": name}
+               for m, name in zip(mentionees, names)
+               if not m.get("isSelf") and m.get("type") != "all"]
+    return ("grant_members", targets) if targets else None
+
+
 class _LineClient(_base._LineClient):
     """Upstream's client plus sent-message tracking and the name-resolution GET endpoints."""
 
@@ -297,6 +362,15 @@ class LineAdapter(_base.LineAdapter):
             if qmid and self._client and str(qmid) in getattr(self._client, "sent_message_ids", ()):
                 mentioned = True
 
+        # ---- In-chat admin commands (before authorization: they are how a group gets authorized) ----
+        if chat_type != "dm":
+            command = parse_admin_command(msg)
+            if command is not None:
+                await self._run_admin_command(
+                    command, chat_id=chat_id, chat_type=chat_type, raw_user_id=source.get("userId"),
+                    reply_token=reply_token)
+                return
+
         # ---- Authorization / routing policy ---------------------------------
         if chat_type == "dm":
             if not authorized:
@@ -434,6 +508,74 @@ class LineAdapter(_base.LineAdapter):
         if getattr(source, "user_id", None):
             line_source.setdefault("userId", str(source.user_id))
         return self._sender_may_trigger(line_source)
+
+    async def _run_admin_command(
+        self, command: Tuple[str, List[Dict[str, str]]], *, chat_id: str, chat_type: str,
+        raw_user_id: Optional[str], reply_token: str,
+    ) -> None:
+        """Execute an in-chat admin command and answer in the chat. Never reaches the agent.
+
+        Only a sender whose real LINE userId is an admin (``platforms.line.admins`` or
+        ``card_admins.line``) may run one; LINE omitting the userId means "not an admin"."""
+        action, targets = command
+        store = self._whitelist
+        reply = None
+        try:
+            if store is None:
+                reply = "⚠️ 白名單儲存無法使用，指令未執行。"
+            elif not raw_user_id or not store.is_card_admin("line", raw_user_id):
+                reply = "⛔ 只有管理員可以使用這個指令。"
+            else:
+                reply = await self._apply_admin_command(store, action, targets, chat_id, chat_type, raw_user_id)
+        except Exception:
+            logger.exception("LINE: admin command %s failed in %s", action, chat_id)
+            reply = "⚠️ 指令執行失敗，請查看 gateway log。"
+        logger.info("LINE: admin command %s in %s by %s", action, chat_id, raw_user_id)
+        await self._send_plain(chat_id, reply_token, reply)
+
+    async def _apply_admin_command(self, store, action, targets, chat_id, chat_type, admin_id) -> str:
+        scope = chat_type  # "group" | "room" — the store's scope vocabulary
+        env_listed = chat_id in (self.allowed_groups if scope == "group" else self.allowed_rooms)
+        in_store = store.is_allowed(scope, chat_id)
+        added_by = f"line:{admin_id}"
+        name = await self._resolve_chat_name(chat_id, chat_type) or ""
+
+        def ensure_whitelisted() -> None:
+            if not (env_listed or in_store):
+                store.add(scope, chat_id, added_by=added_by, name=name)
+
+        if action == "grant_chat":
+            ensure_whitelisted()
+            store.open_chat(scope, chat_id)
+            return "✅ 已授權本群：群組內所有人都可以 @我 對話。"
+        if action == "open_chat":
+            if not (env_listed or in_store):
+                return f"本群尚未授權，請先用「@我 {CMD_GRANT_CHAT}」。"
+            store.open_chat(scope, chat_id)
+            return "✅ 已開放全員：群組內所有人都可以 @我 對話。"
+        if action == "revoke_chat":
+            if env_listed:
+                return ("本群是在環境變數 LINE_ALLOWED_GROUPS / LINE_ALLOWED_ROOMS 授權的，"
+                        "無法從群內取消，請從設定移除後重啟。")
+            if not store.remove(scope, chat_id):
+                return "本群原本就沒有授權。"
+            return "已取消本群授權，之後不會再回應本群。"
+        if action == "grant_members":
+            found = [t for t in targets if t["user_id"]]
+            missing = [t["name"] or "?" for t in targets if not t["user_id"]]
+            missing_note = ("\n未取得這些人的 LINE userId（LINE 只在對方同意提供個人資料時才給）：" +
+                            "、".join(f"@{n}" for n in missing)) if missing else ""
+            if not found:
+                return "⚠️ 沒有取得任何被標記成員的 userId，模式未變更。" + missing_note
+            ensure_whitelisted()
+            members = store.add_chat_members(
+                scope, chat_id, [t["user_id"] for t in found], added_by=added_by,
+                names={t["user_id"]: t["name"] for t in found if t["name"]})
+            added = "、".join(f"@{t['name']}" if t["name"] else t["user_id"] for t in found)
+            return (f"✅ 本群改為指定成員模式：已加入 {added}。\n"
+                    f"目前可對話的成員 {len(members)} 位（管理員一律可對話）；"
+                    f"「@我 {CMD_OPEN_CHAT}」可恢復全員。" + missing_note)
+        return "⚠️ 不認得的指令。"
 
     def _member_may_talk(self, chat_type: str, chat_id: str, raw_user_id: Optional[str]) -> bool:
         """Member-mode check for an already authorized group/room (``"all"`` mode → True).
