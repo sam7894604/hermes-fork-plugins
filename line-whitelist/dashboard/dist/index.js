@@ -150,11 +150,117 @@
   // env-overlay ids (LINE_ALLOWED_USERS/GROUPS/ROOMS) that are otherwise
   // invisible. Locked rows (admin or env-managed) show a 🔒 and no delete.
 
+  // -------------------------------------------------------------------------
+  // Group members panel — "all" (every member may talk) vs "members" (only the
+  // listed userIds + admins). ``known`` = members the bot saw join or speak, so
+  // people who never wrote to the bot can still be picked.
+  // -------------------------------------------------------------------------
+
+  function GroupMembersPanel(props) {
+    const { scope, id, onChanged } = props;
+    const base = `${API}/members/${encodeURIComponent(scope)}/${encodeURIComponent(id)}`;
+    const [view, setView] = useState(null);
+    const [error, setError] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [draft, setDraft] = useState("");
+
+    const load = useCallback(function () {
+      return SDK.fetchJSON(base)
+        .then(function (v) { setView(v); setError(null); })
+        .catch(function (e) { setError(String(e && e.message || e)); });
+    }, [base]);
+
+    useEffect(function () { load(); }, [load]);
+
+    const call = useCallback(function (path, init) {
+      setBusy(true);
+      return SDK.fetchJSON(base + path, init)
+        .then(function (v) { setView(v); setError(null); if (onChanged) onChanged(); })
+        .catch(function (e) { setError(String(e && e.message || e)); })
+        .finally(function () { setBusy(false); });
+    }, [base, onChanged]);
+
+    const post = function (path, body) {
+      return call(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    };
+    const addIds = function (ids) { return post("", { user_ids: ids }); };
+    const addDraft = function () {
+      const ids = draft.split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+      if (ids.length) addIds(ids).then(function () { setDraft(""); });
+    };
+
+    if (!view) {
+      return h("div", { className: "hermes-line-members" },
+        error ? h("div", { className: "hermes-line-msg-err" }, error) : "loading…");
+    }
+    const restricted = view.mode === "members";
+    const others = (view.known || []).filter(function (k) { return !k.is_member; });
+
+    return h("div", { className: "hermes-line-members" },
+      h("div", { className: "hermes-line-members-mode" },
+        h(Button, {
+          size: "sm", variant: restricted ? "outline" : "default", disabled: busy || !restricted,
+          onClick: function () { post("/mode", { mode: "all" }); },
+        }, "全員可對話"),
+        h(Button, {
+          size: "sm", variant: restricted ? "default" : "outline", disabled: busy || restricted,
+          onClick: function () { post("/mode", { mode: "members" }); },
+        }, "只限指定成員"),
+        h("span", { className: "hermes-line-hint" },
+          restricted
+            ? "只有下列成員與管理員能 @bot 觸發；其他人的訊息仍會被旁聽記錄。"
+            : "群組內所有人都能 @bot 對話。下方名單在切換成「只限指定成員」時生效。"),
+      ),
+      h("div", { className: "hermes-line-scope-title" }, "指定成員",
+        h(Badge, { className: "hermes-line-count" }, String((view.members || []).length))),
+      (view.members || []).length === 0
+        ? h("div", { className: "hermes-line-empty" }, restricted ? "none — 目前只有管理員能對話" : "none")
+        : h("div", { className: "hermes-line-chips" },
+            view.members.map(function (m) {
+              return h("span", { key: m.id, className: "hermes-line-chip", title: m.id },
+                m.name || m.id,
+                h("button", {
+                  className: "hermes-line-chip-x", disabled: busy, title: "Remove",
+                  onClick: function () { call("/" + encodeURIComponent(m.id), { method: "DELETE" }); },
+                }, "×"));
+            })),
+      h("div", { className: "hermes-line-scope-title" }, "看過的成員（加入或發言過）",
+        h(Badge, { className: "hermes-line-count" }, String(others.length))),
+      others.length === 0
+        ? h("div", { className: "hermes-line-empty" }, "none")
+        : h("div", { className: "hermes-line-chips" },
+            others.map(function (k) {
+              return h("span", { key: k.id, className: "hermes-line-chip", title: k.id },
+                k.name || k.id,
+                h("button", {
+                  className: "hermes-line-chip-x", disabled: busy, title: "加入指定成員",
+                  onClick: function () { addIds([k.id]); },
+                }, "+"));
+            })),
+      h("div", { className: "hermes-line-addrow" },
+        h(Input, {
+          className: "hermes-line-id-input", placeholder: "U… userId（可多個，以逗號或空白分隔）",
+          value: draft, disabled: busy,
+          onChange: function (e) { setDraft(e.target.value); },
+          onKeyDown: function (e) { if (e.key === "Enter") addDraft(); },
+        }),
+        h(Button, { size: "sm", disabled: busy || !draft.trim(), onClick: addDraft }, "加入"),
+      ),
+      error ? h("div", { className: "hermes-line-msg-err" }, error) : null,
+    );
+  }
+
   function AuthorizedRow(props) {
-    const { entry, scope, resolvable, resolveName, onRemove, busy } = props;
+    const { entry, scope, resolvable, resolveName, onRemove, busy, onChanged } = props;
     const id = entry.id;
     const locked = !!entry.locked;
     const [name, setName] = useState(entry.name || null);
+    const [open, setOpen] = useState(false);
+    const memberScope = scope === "group" || scope === "room";
 
     useEffect(function () {
       let alive = true;
@@ -173,6 +279,16 @@
     return h("div", { className: "hermes-line-auth-row", title: entry.note || "" },
       h("div", { className: "hermes-line-auth-main" },
         h("span", { className: "hermes-line-auth-name" }, name || id),
+        memberScope && entry.mode
+          ? h(Badge, { className: "hermes-line-src hermes-line-src--mode" },
+              entry.mode === "members" ? "指定成員 " + String(entry.member_count || 0) : "全員")
+          : null,
+        memberScope
+          ? h("button", {
+              className: "hermes-line-members-toggle", title: "成員設定",
+              onClick: function () { setOpen(!open); },
+            }, open ? "收合" : "成員")
+          : null,
         entry.admin ? h(Badge, { className: "hermes-line-src hermes-line-src--admin" }, "admin") : null,
         h(Badge, { className: badgeCls }, entry.source || "store"),
         entry.also_in_env ? h(Badge, { className: "hermes-line-src hermes-line-src--env" }, "+env") : null,
@@ -190,11 +306,12 @@
             }, "×")
           : null,
       ),
+      memberScope && open ? h(GroupMembersPanel, { scope: scope, id: id, onChanged: onChanged }) : null,
     );
   }
 
   function AuthorizedSection(props) {
-    const { data, loading, busy, onRemove, resolveName } = props;
+    const { data, loading, busy, onRemove, resolveName, onChanged } = props;
     const total = SCOPES.reduce(function (n, s) {
       return n + (((data && data[s.bucket]) || []).length);
     }, 0);
@@ -226,6 +343,7 @@
                           resolveName: resolveName,
                           busy: busy,
                           onRemove: onRemove,
+                          onChanged: onChanged,
                         });
                       })
                     ),
@@ -619,8 +737,9 @@
     }, []);
 
     // ---- authorized load (store ∪ env overlay) ----------------------------
-    const loadAuthorized = useCallback(function () {
-      setAuthLoading(true);
+    // ``silent`` keeps the list mounted (no "loading…" swap) so an open members panel stays open.
+    const loadAuthorized = useCallback(function (silent) {
+      if (silent !== true) setAuthLoading(true);
       return SDK.fetchJSON(`${API}/authorized`)
         .then(function (data) {
           setAuthorized({
@@ -781,6 +900,7 @@
         busy: busy,
         onRemove: onRemove,
         resolveName: resolveName,
+        onChanged: function () { loadAuthorized(true); },
       }),
       h(SettingsSection, {
         settings: settings,
