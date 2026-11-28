@@ -72,6 +72,18 @@ def _parse_target(target: str) -> "tuple[str, str]":
     return "line", target
 
 
+def _platform_sender():
+    """The gateway's shared ``_send_to_platform`` coroutine.
+
+    It lives in ``gateway.outbound.send`` since upstream f8acc26834 (2026-11-16); older cores keep it in
+    ``tools.send_message_tool``."""
+    try:
+        from gateway.outbound.send import _send_to_platform
+    except ImportError:
+        from tools.send_message_tool import _send_to_platform
+    return _send_to_platform
+
+
 def _resolve_pconfig(config: Any, platform: Any) -> Any:
     """Best-effort fetch of a PlatformConfig object for the sender."""
     try:
@@ -154,7 +166,7 @@ async def notify_unauthorized(
                 )
 
         # Plain-text path (LINE always; telegram/discord if no live adapter/card).
-        from tools.send_message_tool import _send_to_platform
+        _send_to_platform = _platform_sender()
 
         pconfig = _resolve_pconfig(config, platform)
         await _send_to_platform(platform, pconfig, chat_id, message)

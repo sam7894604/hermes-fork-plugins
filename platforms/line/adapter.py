@@ -78,6 +78,24 @@ def _message_text(msg: Dict[str, Any]) -> str:
     return f"[{(msg or {}).get('type', 'unknown')}]"
 
 
+def _observed_rows(store: Any, session_id: str) -> Optional[List[Tuple[str, str, bool]]]:
+    """``(role, content, observed)`` for every stored row of ``session_id``; None without storage.
+
+    Current Hermes reads through the persistence interface (``messages.read_transcript``); older cores
+    exposed the SQLite handle as ``SessionStore._db``. Both are tried so the override fits either."""
+    persistence_for = getattr(store, "_persistence_for_session_id", None)
+    if callable(persistence_for):
+        persistence = persistence_for(session_id)
+        if persistence is not None:
+            return [(row.role, str(row.content or ""), bool(row.observed))
+                    for row in persistence.messages.read_transcript(session_id)]
+    db = getattr(store, "_db", None)
+    if db is None:
+        return None
+    return [(row.get("role"), str(row.get("content") or ""), bool(row.get("observed")))
+            for row in db.get_messages(session_id)]
+
+
 def _bot_mentioned(msg: Dict[str, Any], bot_user_id: Optional[str]) -> bool:
     """True if this text message @-mentions the bot.
 
@@ -598,12 +616,11 @@ class LineAdapter(_base.LineAdapter):
         try:
             shared = self.build_source(chat_id=chat_id, chat_type=chat_type)
             entry = await asyncio.to_thread(store.get_or_create_session, shared)
-            db = getattr(store, "_db", None)
-            if db is None:
+            rows = await asyncio.to_thread(_observed_rows, store, entry.session_id)
+            if rows is None:
                 return None
-            rows = await asyncio.to_thread(db.get_messages, entry.session_id)
-            observed = [str(row["content"]) for row in rows
-                        if row.get("observed") and row.get("role") == "user" and row.get("content")]
+            observed = [content for role, content, is_observed in rows
+                        if is_observed and role == "user" and content]
             if not observed:
                 return None
             body = "\n\n".join(observed[-20:])[-10000:]
