@@ -145,7 +145,40 @@ class TestActions:
         assert store.is_allowed("group", G)
         view = _tap(store, _data(confirm, "確定取消授權"))
         assert not store.is_allowed("group", G)
-        assert "已取消授權" in view.text
+        assert "已從白名單刪除" in view.text
+
+    def test_overview_trash_asks_then_deletes(self, store):
+        store.add_chat_members("group", G, [AMY])
+        overview = panel.overview(store)
+        row = next(r for r in overview.rows if "家庭群" in r[0][0])
+        assert row[1][0] == "🗑"
+        confirm = _tap(store, row[1][1])
+        assert store.is_allowed("group", G), "asking must not delete"
+        assert _data(confirm, "取消") == "lwp:o:0"  # cancel returns to the overview, not the group page
+        view = _tap(store, _data(confirm, "確定刪除"))
+        assert not store.is_allowed("group", G)
+        assert store.chat_mode("group", G) == "all" and store.chat_members("group", G) == []
+        assert not any("家庭群" in label for label, _ in _buttons(view))
+
+    def test_overview_trash_on_pending_ignores_it(self, store):
+        store.record_attempt(G_PEND, source_type="group", name="新群")
+        row = next(r for r in panel.overview(store).rows if "新群" in r[0][0])
+        _tap(store, _data(_tap(store, row[1][1]), "確定忽略"))
+        assert G_PEND not in [p["id"] for p in store.list_pending()]
+        assert not store.is_allowed("group", G_PEND)
+
+    def test_env_group_has_no_trash(self, store, monkeypatch):
+        monkeypatch.setenv("LINE_ALLOWED_GROUPS", G_ENV)
+        row = next(r for r in panel.overview(store).rows if r[0][1] == f"lwp:v:g:{G_ENV}:0")
+        assert len(row) == 1
+        view = _tap(store, f"lwp:d:g:{G_ENV}")  # a forged 🗑 is refused
+        assert "環境變數" in view.text and G_ENV in os.environ["LINE_ALLOWED_GROUPS"]
+
+    def test_every_screen_can_be_closed(self, store):
+        store.record_attempt(G_PEND, source_type="group", name="新群")
+        for view in (panel.overview(store), panel.chat_view(store, "group", G),
+                     panel.chat_view(store, "group", G_PEND)):
+            assert panel.CLOSE in [d for _, d in _buttons(view)]
 
     def test_env_group_cannot_be_revoked_here(self, store, monkeypatch):
         monkeypatch.setenv("LINE_ALLOWED_GROUPS", G_ENV)
@@ -226,6 +259,26 @@ class TestTelegramGlue:
                 patch.object(_tg, "_whitelist_store_class", return_value=lambda: store):
             await adapter._handle_callback_query(update, MagicMock())
         adapter.send_line_panel.assert_not_called()
+
+    async def test_close_deletes_the_card(self, store):
+        adapter = card._make_adapter()
+        update, query = card._make_query(panel.CLOSE, user_id="12345")  # closing needs no whitelist admin
+        query.message.delete = AsyncMock()
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False), \
+                patch.object(_tg, "_whitelist_store_class", return_value=lambda: store):
+            await adapter._handle_callback_query(update, MagicMock())
+        query.message.delete.assert_awaited_once()
+        query.edit_message_text.assert_not_called()
+
+    async def test_close_collapses_when_delete_is_refused(self, store):
+        adapter = card._make_adapter()
+        update, query = card._make_query(panel.CLOSE)
+        query.message.delete = AsyncMock(side_effect=Exception("message can't be deleted"))
+        with patch.dict(os.environ, {"TELEGRAM_ALLOWED_USERS": "*"}, clear=False), \
+                patch.object(_tg, "_whitelist_store_class", side_effect=ImportError("store down")):
+            await adapter._handle_callback_query(update, MagicMock())
+        query.edit_message_text.assert_awaited_once()
+        assert query.edit_message_text.await_args.kwargs["reply_markup"] is None
 
     async def test_store_unavailable_fails_closed(self):
         adapter = card._make_adapter()
