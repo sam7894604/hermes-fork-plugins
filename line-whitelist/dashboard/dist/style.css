@@ -446,3 +446,34 @@
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+
+/* Group members panel (members-only mode). */
+.hermes-line-src--mode {
+  background: var(--primary, #1e3a8a);
+  color: var(--primary-foreground, #e0e7ff);
+}
+.hermes-line-members-toggle {
+  font-size: 12px;
+  padding: 0 6px;
+  border: 1px solid var(--border, #374151);
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.hermes-line-members {
+  margin: 8px 0 4px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border, #374151);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hermes-line-members-mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.hermes-line-members-mode .hermes-line-hint { margin-top: 0; }

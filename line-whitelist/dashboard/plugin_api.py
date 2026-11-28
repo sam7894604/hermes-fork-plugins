@@ -308,8 +308,104 @@ def list_authorized():
                 "locked": True,  # env-managed → not deletable from dashboard
             })
 
+        member_scope = _BUCKET_TO_MEMBER_SCOPE.get(bucket)
+        if member_scope and callable(getattr(store, "chat_mode", None)):
+            for row in rows:
+                try:
+                    row["mode"] = store.chat_mode(member_scope, row["id"])
+                    row["member_count"] = len(store.chat_members(member_scope, row["id"]))
+                except Exception:
+                    log.debug("member mode lookup failed for %s", row["id"], exc_info=True)
         out[bucket] = rows
     return out
+
+
+# ---------------------------------------------------------------------------
+# Members-only mode for groups / rooms
+# ---------------------------------------------------------------------------
+#
+# A whitelisted group admits every member ("all") unless it is switched to "members": then only the
+# listed userIds (plus admins) may trigger the agent. ``known`` lists the members the adapter has seen
+# join or speak, so the operator can pick people who never wrote to the bot.
+
+_BUCKET_TO_MEMBER_SCOPE = {"groups": "group", "rooms": "room"}
+_MEMBER_SCOPES = ("group", "room")
+
+
+def _member_scope(scope: str) -> str:
+    if scope not in _MEMBER_SCOPES:
+        raise HTTPException(status_code=400, detail=f"scope must be one of {_MEMBER_SCOPES}")
+    return scope
+
+
+def _members_view(store, scope: str, chat_id: str) -> dict:
+    meta = store._chat_meta(scope, chat_id) if hasattr(store, "_chat_meta") else {}
+    names = meta.get("member_names") if isinstance(meta.get("member_names"), dict) else {}
+    known = store.known_members(scope, chat_id)
+    members = store.chat_members(scope, chat_id)
+    member_set = set(members)
+    return {
+        "scope": scope,
+        "id": chat_id,
+        "mode": store.chat_mode(scope, chat_id),
+        "members": [{"id": m, "name": names.get(m) or (known.get(m) or {}).get("name", "")} for m in members],
+        "known": sorted(
+            ({"id": uid, "name": (row or {}).get("name", ""), "seen_at": (row or {}).get("seen_at"),
+              "is_member": uid in member_set} for uid, row in known.items()),
+            key=lambda r: r.get("seen_at") or 0, reverse=True),
+    }
+
+
+@router.get("/members/{scope}/{id}")
+def get_members(scope: str, id: str):
+    """``{scope, id, mode, members: [{id, name}], known: [{id, name, seen_at, is_member}]}``."""
+    return _members_view(_get_store(), _member_scope(scope), id)
+
+
+class MembersBody(BaseModel):
+    user_ids: list[str]
+
+
+@router.post("/members/{scope}/{id}")
+def add_members(scope: str, id: str, payload: MembersBody):
+    """Add userIds and switch the chat to members-only mode (idempotent)."""
+    scope = _member_scope(scope)
+    ids = [u.strip() for u in (payload.user_ids or []) if u and u.strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="user_ids is required")
+    bad = [u for u in ids if not u.startswith("U")]
+    if bad:
+        raise HTTPException(status_code=400, detail=f"LINE user ids start with 'U': {bad}")
+    store = _get_store()
+    store.add_chat_members(scope, id, ids, added_by="dashboard")
+    return {"ok": True, **_members_view(store, scope, id)}
+
+
+@router.delete("/members/{scope}/{id}/{user_id}")
+def remove_member(scope: str, id: str, user_id: str):
+    """Drop one member (idempotent). The mode is unchanged: an emptied members-only chat admits admins only."""
+    scope = _member_scope(scope)
+    store = _get_store()
+    store.remove_chat_members(scope, id, [user_id])
+    return {"ok": True, **_members_view(store, scope, id)}
+
+
+class ModeBody(BaseModel):
+    mode: str
+
+
+@router.post("/members/{scope}/{id}/mode")
+def set_mode(scope: str, id: str, payload: ModeBody):
+    """``all`` → every member may talk (list kept); ``members`` → only listed members + admins."""
+    scope = _member_scope(scope)
+    store = _get_store()
+    if payload.mode == "all":
+        store.open_chat(scope, id)
+    elif payload.mode == "members":
+        store.add_chat_members(scope, id, [], added_by="dashboard")
+    else:
+        raise HTTPException(status_code=400, detail="mode must be 'all' or 'members'")
+    return {"ok": True, **_members_view(store, scope, id)}
 
 
 # ---------------------------------------------------------------------------
