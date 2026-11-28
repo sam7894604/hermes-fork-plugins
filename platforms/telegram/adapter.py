@@ -9,6 +9,10 @@ entry stays upstream's.
 dispatched ahead of upstream's ``_handle_callback_query`` table and drive the LINE override plugin's
 ``WhitelistStore``. The LINE plugin's ``notify_unauthorized`` picks this card when the notify target is
 ``telegram:<chat>``.
+
+``/line`` (registered here as a plugin command) and the card's 📋 button open the LINE authorization
+panel (``line_panel``): authorized/pending groups, their mode and a member checklist, edited in place
+through ``lwp:`` callbacks.
 """
 from __future__ import annotations
 
@@ -19,6 +23,8 @@ from typing import Any, Dict, Optional
 
 from gateway.platforms.base import SendResult
 from plugins.platforms.telegram import adapter as _base
+
+from . import line_panel
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +79,8 @@ class TelegramAdapter(_base.TelegramAdapter):
                 _base.InlineKeyboardButton("✅ Approve", callback_data=f"linewl:approve:{source_type}:{source_id}"),
                 _base.InlineKeyboardButton("⛔ Ignore", callback_data=f"linewl:ignore:{source_type}:{source_id}"),
                 _base.InlineKeyboardButton("➖ Skip", callback_data=f"linewl:skip:{source_type}:{source_id}"),
+            ], [
+                _base.InlineKeyboardButton("📋 授權面板", callback_data=line_panel.OPEN_NEW),
             ]])
 
             thread_id = self._metadata_thread_id(metadata)
@@ -98,7 +106,77 @@ class TelegramAdapter(_base.TelegramAdapter):
             self._accept_update()
             await self._handle_line_whitelist_callback(query, data, self._callback_ctx(query))
             return
+        if isinstance(data, str) and data.startswith(line_panel.PREFIX):
+            self._accept_update()
+            await self._handle_line_panel_callback(query, data, self._callback_ctx(query))
+            return
         await super()._handle_callback_query(update, context)
+
+    # -- LINE authorization panel -------------------------------------------------------------------
+    @staticmethod
+    def _panel_markup(view: "line_panel.View"):
+        return _base.InlineKeyboardMarkup([
+            [_base.InlineKeyboardButton(label, callback_data=data) for label, data in row]
+            for row in view.rows
+        ])
+
+    async def send_line_panel(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        """Post the LINE authorization panel's overview card to ``chat_id``."""
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            view = line_panel.overview(_whitelist_store_class()())
+            thread_id = self._metadata_thread_id(metadata)
+            kwargs: Dict[str, Any] = {
+                "chat_id": _base.normalize_telegram_chat_id(chat_id), "text": view.text,
+                "parse_mode": _base.ParseMode.HTML, "reply_markup": self._panel_markup(view),
+                **self._link_preview_kwargs(),
+            }
+            kwargs.update(self._thread_kwargs_for_send(chat_id, thread_id, metadata, reply_to_message_id=None,
+                                                       reply_to_mode=self._reply_to_mode))
+            msg = await self._send_message_with_thread_fallback(**kwargs)
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as e:
+            logger.warning("[%s] send_line_panel failed: %s", self.name, e)
+            return SendResult(success=False, error=str(e))
+
+    async def _handle_line_panel_callback(self, query, data: str, cb: Dict[str, Any]) -> None:
+        """``lwp:`` taps: Telegram's callback auth, then whitelist-admin (fail closed), then the panel
+        applies the tap and the card is redrawn in place."""
+        if not await self._callback_authorized(query, cb, "⛔ You are not authorized."):
+            return
+        caller_id = str(getattr(query.from_user, "id", ""))
+        try:
+            store = _whitelist_store_class()()
+            is_admin = store.is_card_admin("telegram", caller_id)
+        except Exception:
+            logger.warning("LINE panel: whitelist store unavailable", exc_info=True)
+            await query.answer(text="Whitelist unavailable.")
+            return
+        if not is_admin:
+            await query.answer(text="⛔ 你不是白名單管理員")
+            return
+        if data == line_panel.OPEN_NEW:
+            # From the decision card: post the panel as a NEW message so the card (often the only way to
+            # approve a DM stranger) stays put.
+            message = getattr(query, "message", None)
+            thread_id = getattr(message, "message_thread_id", None)
+            res = await self.send_line_panel(str(getattr(message, "chat_id", "")),
+                                             {"thread_id": thread_id} if thread_id else None)
+            await query.answer(text=None if res.success else "授權面板送出失敗")
+            return
+        try:
+            view = line_panel.handle(store, data, actor=f"telegram:{caller_id}")
+        except Exception as exc:
+            logger.error("LINE panel action failed (data=%s): %s", data, exc)
+            await query.answer(text="操作失敗")
+            return
+        await query.answer(text=view.toast or None)
+        try:
+            await query.edit_message_text(text=view.text, parse_mode=_base.ParseMode.HTML,
+                                          reply_markup=self._panel_markup(view))
+        except Exception as exc:  # "message is not modified" on a refresh with no change
+            logger.debug("LINE panel edit skipped: %s", exc)
 
     async def _handle_line_whitelist_callback(self, query, data: str, cb: Dict[str, Any]) -> None:
         """``linewl:action:source_type:id`` — approve/ignore hit the shared store; skip is a no-op. Every
@@ -174,9 +252,52 @@ class TelegramAdapter(_base.TelegramAdapter):
             pass  # non-fatal if the edit fails
 
 
+_live_adapter: "Optional[TelegramAdapter]" = None
+
+
+def _telegram_adapter() -> "Optional[TelegramAdapter]":
+    """The running gateway's Telegram adapter (falls back to the last one this plugin built)."""
+    try:
+        from gateway.config import Platform
+        from gateway.run import _gateway_runner_ref
+
+        runner = _gateway_runner_ref()
+        adapter = runner.adapters.get(Platform("telegram")) if runner is not None else None
+        if adapter is not None:
+            return adapter
+    except Exception:
+        logger.debug("LINE panel: gateway runner lookup failed", exc_info=True)
+    return _live_adapter
+
+
+async def _line_command(raw_args: str = "", source=None) -> Optional[str]:
+    """``/line`` — post the LINE authorization panel into this Telegram chat (whitelist admins only)."""
+    if source is None:  # a core that does not hand plugin commands their chat
+        return "這版 Hermes 核心沒有提供指令來源，/line 無法使用；請改用白名單通知卡上的「📋 授權面板」。"
+    platform = getattr(source, "platform", None)
+    platform = getattr(platform, "value", platform)
+    if str(platform) != "telegram":
+        return "請在 Telegram 使用 /line 開啟 LINE 授權面板。"
+    try:
+        store = _whitelist_store_class()()
+        if not store.is_card_admin("telegram", str(getattr(source, "user_id", "") or "")):
+            return "⛔ 你不是白名單管理員（platforms.line.card_admins.telegram）。"
+    except Exception:
+        logger.warning("/line: whitelist store unavailable", exc_info=True)
+        return "LINE 白名單外掛不可用。"
+    adapter = _telegram_adapter()
+    if adapter is None or getattr(type(adapter), "send_line_panel", None) is None:
+        return "Telegram 介面尚未就緒，請稍後再試。"
+    thread_id = getattr(source, "thread_id", None)
+    res = await adapter.send_line_panel(str(source.chat_id), {"thread_id": thread_id} if thread_id else None)
+    return None if getattr(res, "success", False) else f"授權面板送出失敗：{getattr(res, 'error', '')}"
+
+
 def _build_adapter(config):
     """Mirror of upstream's factory (``TelegramAdapter`` + notification mode) for this subclass."""
+    global _live_adapter
     adapter = TelegramAdapter(config)
+    _live_adapter = adapter
     try:
         adapter._notifications_mode = _base._resolve_notifications_mode()
     except Exception:
@@ -203,3 +324,7 @@ class _OverrideContext:
 def register(ctx) -> None:
     """Plugin entry point: upstream's registration with this adapter."""
     _base.register(_OverrideContext(ctx, adapter_factory=_build_adapter))
+    try:
+        ctx.register_command("line", handler=_line_command, description="LINE 授權面板：群組、模式與成員")
+    except Exception:
+        logger.warning("could not register /line (LINE authorization panel)", exc_info=True)

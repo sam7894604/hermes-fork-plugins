@@ -112,6 +112,7 @@ class TestSendWhitelistDecision:
             "linewl:approve:group:Cabc123",
             "linewl:ignore:group:Cabc123",
             "linewl:skip:group:Cabc123",
+            "lwp:n",  # posts the LINE authorization panel as a new message
         ]
         # callback_data must stay under Telegram's 64-byte limit
         assert all(len(d.encode()) < 64 for d in datas)

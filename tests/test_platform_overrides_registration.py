@@ -21,6 +21,10 @@ CASES = [
 # allowlist env so the gateway's chat-scoped grant admits every member of an env-listed group.
 DECLARED_EXTENSIONS = {"line": {"group_allowed_chats_env": "LINE_ALLOWED_GROUPS"}}
 
+# Registrations an override adds beyond upstream's (``(method, first positional arg)``). Telegram adds the
+# ``/line`` command that opens the LINE authorization panel.
+DECLARED_EXTRA_REGISTRATIONS = {"telegram": [("register_command", "line")]}
+
 
 class _Recorder:
     """Stand-in PluginContext that records every registration it receives."""
@@ -63,7 +67,10 @@ def test_register_reuses_upstreams_entry_with_the_override_adapter(name, cls_nam
             continue
         if key != "adapter_factory":
             assert ours.platform[key] == value, key
-    assert ours.other == theirs.other
+    declared = DECLARED_EXTRA_REGISTRATIONS.get(name, [])
+    extra_calls = [c for c in ours.other if (c[0], c[1][0] if c[1] else None) in declared]
+    assert [(c[0], c[1][0]) for c in extra_calls] == declared
+    assert [c for c in ours.other if c not in extra_calls] == theirs.other
 
     cfg = PlatformConfig(enabled=True, token="t", extra=dict(extra))
     assert type(theirs.platform["adapter_factory"](cfg)) is getattr(upstream, cls_name)

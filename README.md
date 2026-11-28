@@ -8,7 +8,7 @@ system only, so a Hermes install can follow upstream releases directly and keep 
 |---|---|---|
 | `platforms/line` | platform override | subclass of the bundled LINE adapter: config-backed whitelist with admin notification and pending queue, `requires_mention` gating (quote-reply of the bot counts), passive group context + on-demand media backfill, display names, Markdown tables → bullets, and the `line_whitelist` agent tool |
 | `platforms/discord` | platform override | subclass of the bundled Discord adapter: `? `/`?? ` auto-choice buttons after a reply, and the Approve/Ignore/Skip LINE whitelist card |
-| `platforms/telegram` | platform override | subclass of the bundled Telegram adapter: the Approve/Ignore/Skip LINE whitelist card (`linewl:` callbacks) |
+| `platforms/telegram` | platform override | subclass of the bundled Telegram adapter: the Approve/Ignore/Skip LINE whitelist card (`linewl:` callbacks) and the `/line` LINE authorization panel (authorized/pending groups, everyone vs. listed-members mode, member checklist; `lwp:` callbacks, whitelist admins only) |
 | `line-whitelist` | dashboard | LINE allowlist admin tab (users/groups/rooms, pending queue, records, name resolution); reads the store shipped by `platforms/line` |
 | `groq-cf-stt` | transcription provider (`stt.provider: groq-cf`) | Groq Whisper through a Cloudflare AI Gateway (`cf-aig-authorization` from `CF_AIG_TOKEN`, BYOK); direct `api.groq.com` behaves like the built-in `groq` backend |
 | `tokens-footer` | hooks (`post_api_request` + `transform_llm_output`) | appends the turn's `in/out/rsn/cache` token counts to gateway replies when `tokens` is listed in `display.runtime_footer.fields` |
