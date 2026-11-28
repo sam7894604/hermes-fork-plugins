@@ -415,8 +415,14 @@ class WhitelistStore:
             return False
         return user_id in self.chat_members(scope, chat_id) or self.is_card_admin("line", user_id)
 
-    def add_chat_members(self, scope: str, chat_id: str, user_ids: list, *, added_by: str = "") -> list:
-        """Switch the chat to ``"members"`` mode and add ``user_ids``. Returns the resulting member list."""
+    def add_chat_members(
+        self, scope: str, chat_id: str, user_ids: list, *, added_by: str = "",
+        names: Optional[Dict[str, str]] = None,
+    ) -> list:
+        """Switch the chat to ``"members"`` mode and add ``user_ids``. Returns the resulting member list.
+
+        ``names`` (userId → display name, e.g. from the @mention text) is kept under ``member_names`` for
+        the Dashboard; a blank name never overwrites a known one."""
         if scope not in _MEMBER_SCOPES:
             raise WhitelistError(f"member mode is not available for scope {scope!r}")
         ids = [str(u).strip() for u in (user_ids or []) if str(u).strip()]
@@ -428,6 +434,10 @@ class WhitelistStore:
                     members.append(u)
             entry["mode"] = _MODE_MEMBERS
             entry["members"] = members
+            known = self._as_dict(entry.get("member_names"))
+            known.update({str(k): str(v) for k, v in (names or {}).items() if str(v).strip()})
+            if known:
+                entry["member_names"] = known
             if added_by:
                 entry["members_updated_by"] = added_by
             entry["members_updated_at"] = time.time()
