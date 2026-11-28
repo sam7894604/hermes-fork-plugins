@@ -12,7 +12,8 @@ is kept between taps, so a card still works after a restart; a prefix that no lo
 one member asks for a refresh instead of guessing.
 
 Changes that silence people ask first: the first member ticked while the chat is open to everyone (it
-becomes members-only), switching to members-only with nobody listed, and revoking the chat.
+becomes members-only), switching to members-only with nobody listed, and revoking the chat (from its
+page or the overview's 🗑, which ignores a pending one instead). Every screen has ✖ 關閉.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 PREFIX = "lwp:"
 OPEN_NEW = PREFIX + "n"  # the decision card's 📋 button: post the panel as a new message (adapter-handled)
+CLOSE = PREFIX + "c"     # ✖ 關閉: delete the panel message (adapter-handled)
 _PAGE = 8
 _UID_PREFIX = 12
 _NAME_MAX = 24
@@ -133,9 +135,10 @@ def _pager(rows: List[List[Button]], page: int, pages: int, make) -> None:
 # views
 # ---------------------------------------------------------------------------
 def overview(store, page: int = 0, notice: str = "") -> View:
-    entries: List[Tuple[str, str, str]] = []  # (scope, chat_id, label)
+    entries: List[Tuple[str, str, str, bool]] = []  # (scope, chat_id, label, deletable)
     for scope in ("group", "room"):
         seen = set()
+        env = set(_env_ids(scope))
         for chat_id in _env_ids(scope) + _store_ids(store, scope):
             if chat_id in seen:
                 continue
@@ -145,11 +148,11 @@ def overview(store, page: int = 0, notice: str = "") -> View:
             else:
                 badge = "全員"
             name = _label_for(_chat_name(store, scope, chat_id), chat_id)
-            entries.append((scope, chat_id, f"{_ICON[scope]} {name} · {badge}"))
+            entries.append((scope, chat_id, f"{_ICON[scope]} {name} · {badge}", chat_id not in env))
     authorized = len(entries)
     for p in _pending(store):
         name = _label_for(p.get("name") or "", p["id"])
-        entries.append((p["source_type"], p["id"], f"⏳ {name}（待核准）"))
+        entries.append((p["source_type"], p["id"], f"⏳ {name}（待核准）", True))
 
     users = len(_store_ids_users(store))
     lines = ["<b>LINE 授權面板</b>", f"已授權群組／聊天室：{authorized}　待核准：{len(entries) - authorized}"
@@ -159,14 +162,18 @@ def overview(store, page: int = 0, notice: str = "") -> View:
     if not entries:
         lines.append("\n目前沒有已授權或待核准的群組。")
     else:
-        lines.append("\n點群組查看與調整授權：")
+        lines.append("\n點群組查看與調整授權；🗑 刪除（會先確認）：")
 
     pages = max(1, -(-len(entries) // _PAGE))
     page = min(max(page, 0), pages - 1)
-    rows = [[(label, _cb("v", _SCOPE_CODE[scope], chat_id, 0))]
-            for scope, chat_id, label in entries[page * _PAGE:(page + 1) * _PAGE]]
+    rows: List[List[Button]] = []
+    for scope, chat_id, label, deletable in entries[page * _PAGE:(page + 1) * _PAGE]:
+        row: List[Button] = [(label, _cb("v", _SCOPE_CODE[scope], chat_id, 0))]
+        if deletable:
+            row.append(("🗑", _cb("d", _SCOPE_CODE[scope], chat_id)))
+        rows.append(row)
     _pager(rows, page, pages, lambda p: _cb("o", p))
-    rows.append([("🔄 重新整理", _cb("o", page))])
+    rows.append([("🔄 重新整理", _cb("o", page)), ("✖ 關閉", CLOSE)])
     return View("\n".join(lines), rows)
 
 
@@ -185,7 +192,7 @@ def chat_view(store, scope: str, chat_id: str, page: int = 0, notice: str = "") 
         head.append("\n狀態：⏳ 待核准")
         return View("\n".join(head), [
             [("✅ 核准（全員可對話）", _cb("p", s, chat_id)), ("⛔ 忽略", _cb("i", s, chat_id))],
-            [("← 返回總覽", _cb("o", 0))],
+            [("← 返回總覽", _cb("o", 0)), ("✖ 關閉", CLOSE)],
         ])
 
     mode = store.chat_mode(scope, chat_id)
@@ -223,15 +230,17 @@ def chat_view(store, scope: str, chat_id: str, page: int = 0, notice: str = "") 
     if source == "store":
         nav.insert(1, ("🗑 取消授權", _cb("x", s, chat_id)))
     rows.append(nav)
+    rows.append([("✖ 關閉", CLOSE)])
     if mode != "members" and any(r["member"] for r in member_rows):
         head.append("（☑️ 是先前名單上的人；切回「只限指定成員」時生效）")
     return View("\n".join(head), rows)
 
 
-def _confirm(store, scope: str, chat_id: str, question: str, yes: str, yes_data: str) -> View:
+def _confirm(store, scope: str, chat_id: str, question: str, yes: str, yes_data: str,
+             cancel_data: Optional[str] = None) -> View:
     name = _chat_name(store, scope, chat_id) or chat_id
     return View(f"<b>{_ICON[scope]} {html.escape(name)}</b>\n\n{html.escape(question)}", [
-        [(yes, yes_data), ("取消", _cb("v", _SCOPE_CODE[scope], chat_id, 0))],
+        [(yes, yes_data), ("取消", cancel_data or _cb("v", _SCOPE_CODE[scope], chat_id, 0))],
     ])
 
 
@@ -252,6 +261,16 @@ def handle(store, data: str, *, actor: str) -> View:
 
     if op == "v":
         return chat_view(store, scope, chat_id, _int(parts, 3))
+    if op == "d":  # 🗑 on the overview: ask, and come back to the overview on cancel
+        back = _cb("o", 0)
+        if authorized == "store":
+            return _confirm(store, scope, chat_id, "從白名單刪除這個群組？刪除後 bot 不會再回應它（成員名單設定一併清除）。",
+                            "確定刪除", _cb("X", s, chat_id), back)
+        if authorized is None and any(p.get("id") == chat_id for p in _pending(store)):
+            return _confirm(store, scope, chat_id, "忽略這個待核准群組？之後它再傳訊息也不會再通知你。",
+                            "確定忽略", _cb("i", s, chat_id), back)
+        notice = "這個群組是環境變數授權的，請改 env。" if authorized == "env" else "這個群組已不在清單中。"
+        return overview(store, notice=notice)
     if op in ("p", "i") and authorized is not None:  # a stale ⏳ button for a chat approved meanwhile
         return _with_toast(chat_view(store, scope, chat_id, notice="這個群組已經在白名單中。"), "已授權")
     if op == "p":
@@ -306,7 +325,7 @@ def handle(store, data: str, *, actor: str) -> View:
         if authorized == "env":
             return chat_view(store, scope, chat_id, notice="這個群組是環境變數授權的，請改 env。")
         store.remove(scope, chat_id)
-        return _with_toast(overview(store, notice="🗑 已取消授權。"), "已取消授權")
+        return _with_toast(overview(store, notice="🗑 已從白名單刪除。"), "已刪除")
     return overview(store, notice="未知的操作，已回到總覽。")
 
 

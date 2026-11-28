@@ -145,6 +145,18 @@ class TelegramAdapter(_base.TelegramAdapter):
         applies the tap and the card is redrawn in place."""
         if not await self._callback_authorized(query, cb, "⛔ You are not authorized."):
             return
+        if data == line_panel.CLOSE:
+            # Changes nothing in the whitelist, so it works even when the LINE store is unavailable.
+            await query.answer(text=None)
+            try:
+                await query.message.delete()
+            except Exception as exc:  # e.g. too old to delete: strip the buttons instead
+                logger.debug("LINE panel delete failed, collapsing instead: %s", exc)
+                try:
+                    await query.edit_message_text(text="LINE 授權面板已關閉。", reply_markup=None)
+                except Exception:
+                    logger.debug("LINE panel collapse failed", exc_info=True)
+            return
         caller_id = str(getattr(query.from_user, "id", ""))
         try:
             store = _whitelist_store_class()()
