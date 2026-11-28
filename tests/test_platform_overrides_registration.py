@@ -17,6 +17,10 @@ CASES = [
     ("telegram", "TelegramAdapter", {}),
 ]
 
+# Entry fields an override deliberately adds on top of upstream's registration. LINE declares its group
+# allowlist env so the gateway's chat-scoped grant admits every member of an env-listed group.
+DECLARED_EXTENSIONS = {"line": {"group_allowed_chats_env": "LINE_ALLOWED_GROUPS"}}
+
 
 class _Recorder:
     """Stand-in PluginContext that records every registration it receives."""
@@ -50,8 +54,13 @@ def test_register_reuses_upstreams_entry_with_the_override_adapter(name, cls_nam
     upstream.register(theirs)
 
     assert theirs.platform_args == () and ours.platform_args == ()  # the override patches by keyword
-    assert set(ours.platform) == set(theirs.platform)
+    extensions = DECLARED_EXTENSIONS.get(name, {})
+    assert set(ours.platform) == set(theirs.platform) | set(extensions)
+    for key, value in extensions.items():
+        assert ours.platform[key] == value, key
     for key, value in theirs.platform.items():
+        if key in extensions:
+            continue
         if key != "adapter_factory":
             assert ours.platform[key] == value, key
     assert ours.other == theirs.other

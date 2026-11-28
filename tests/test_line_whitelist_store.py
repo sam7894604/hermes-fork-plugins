@@ -528,9 +528,7 @@ def test_notify_unauthorized_sends_once(monkeypatch):
     async def fake_send(platform, pconfig, chat_id, message, **kw):
         sent.append((chat_id, message))
 
-    import tools.send_message_tool as smt
-
-    monkeypatch.setattr(smt, "_send_to_platform", fake_send, raising=False)
+    monkeypatch.setattr(whitelist_notify, "_platform_sender", lambda: fake_send)
 
     cfg = FakeGatewayConfig("Uadmin_home")
 
@@ -560,9 +558,7 @@ def test_notify_unauthorized_uses_explicit_override_target(monkeypatch):
     async def fake_send(platform, pconfig, chat_id, message, **kw):
         sent.append(chat_id)
 
-    import tools.send_message_tool as smt
-
-    monkeypatch.setattr(smt, "_send_to_platform", fake_send, raising=False)
+    monkeypatch.setattr(whitelist_notify, "_platform_sender", lambda: fake_send)
 
     ok = _run(
         whitelist_notify.notify_unauthorized(
@@ -582,9 +578,7 @@ def test_notify_unauthorized_cross_platform_target(monkeypatch):
     async def fake_send(platform, pconfig, chat_id, message, **kw):
         sent.append((getattr(platform, "value", str(platform)), chat_id))
 
-    import tools.send_message_tool as smt
-
-    monkeypatch.setattr(smt, "_send_to_platform", fake_send, raising=False)
+    monkeypatch.setattr(whitelist_notify, "_platform_sender", lambda: fake_send)
 
     ok = _run(
         whitelist_notify.notify_unauthorized(
@@ -604,9 +598,7 @@ def test_notify_unauthorized_swallows_send_errors(monkeypatch):
     async def boom(*a, **k):
         raise RuntimeError("network down")
 
-    import tools.send_message_tool as smt
-
-    monkeypatch.setattr(smt, "_send_to_platform", boom, raising=False)
+    monkeypatch.setattr(whitelist_notify, "_platform_sender", lambda: boom)
 
     # must not raise, returns False
     ok = _run(
