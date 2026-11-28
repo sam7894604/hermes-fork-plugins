@@ -78,22 +78,24 @@ def _message_text(msg: Dict[str, Any]) -> str:
     return f"[{(msg or {}).get('type', 'unknown')}]"
 
 
-def _observed_rows(store: Any, session_id: str) -> Optional[List[Tuple[str, str, bool]]]:
-    """``(role, content, observed)`` for every stored row of ``session_id``; None without storage.
+_ROW_FIELDS = ("role", "content", "observed", "timestamp", "platform_message_id")
+
+
+def _transcript_rows(store: Any, session_id: str) -> Optional[List[Dict[str, Any]]]:
+    """Stored rows of ``session_id`` as plain dicts (``_ROW_FIELDS``); None when there is no storage.
 
     Current Hermes reads through the persistence interface (``messages.read_transcript``); older cores
     exposed the SQLite handle as ``SessionStore._db``. Both are tried so the override fits either."""
-    persistence_for = getattr(store, "_persistence_for_session_id", None)
-    if callable(persistence_for):
-        persistence = persistence_for(session_id)
+    # Looked up on the class: a test double's auto-attributes must not pose as the persistence interface.
+    if callable(getattr(type(store), "_persistence_for_session_id", None)):
+        persistence = store._persistence_for_session_id(session_id)
         if persistence is not None:
-            return [(row.role, str(row.content or ""), bool(row.observed))
+            return [{f: getattr(row, f, None) for f in _ROW_FIELDS}
                     for row in persistence.messages.read_transcript(session_id)]
     db = getattr(store, "_db", None)
-    if db is None:
+    if db is None or not hasattr(db, "get_messages"):
         return None
-    return [(row.get("role"), str(row.get("content") or ""), bool(row.get("observed")))
-            for row in db.get_messages(session_id)]
+    return [{f: row.get(f) for f in _ROW_FIELDS} for row in db.get_messages(session_id)]
 
 
 def _bot_mentioned(msg: Dict[str, Any], bot_user_id: Optional[str]) -> bool:
@@ -637,11 +639,11 @@ class LineAdapter(_base.LineAdapter):
         try:
             shared = self.build_source(chat_id=chat_id, chat_type=chat_type)
             entry = await asyncio.to_thread(store.get_or_create_session, shared)
-            rows = await asyncio.to_thread(_observed_rows, store, entry.session_id)
+            rows = await asyncio.to_thread(_transcript_rows, store, entry.session_id)
             if rows is None:
                 return None
-            observed = [content for role, content, is_observed in rows
-                        if is_observed and role == "user" and content]
+            observed = [str(row["content"]) for row in rows
+                        if row["observed"] and row["role"] == "user" and row["content"]]
             if not observed:
                 return None
             body = "\n\n".join(observed[-20:])[-10000:]
@@ -729,13 +731,13 @@ class LineAdapter(_base.LineAdapter):
         try:
             shared = self.build_source(chat_id=chat_id, chat_type=chat_type)
             entry = store.get_or_create_session(shared)
-            db = getattr(store, "_db", None)
-            if db is None or not hasattr(db, "get_messages"):
+            rows = _transcript_rows(store, entry.session_id)
+            if rows is None:
                 return None, [], []
             now = time.time()
             # (message_id, kind, hhmm, file_name)
             candidates: List[Tuple[str, str, str, str]] = []
-            for row in db.get_messages(entry.session_id):
+            for row in rows:
                 if not row.get("observed"):
                     continue
                 ts = row.get("timestamp")
@@ -808,10 +810,10 @@ class LineAdapter(_base.LineAdapter):
             else:
                 lookup_src = self.build_source(chat_id=chat_id, chat_type=chat_type, user_id=source.get("userId"))
             entry = store.get_or_create_session(lookup_src)
-            db = getattr(store, "_db", None)
-            if db is None or not hasattr(db, "get_messages"):
+            rows = _transcript_rows(store, entry.session_id)
+            if rows is None:
                 return "(In reply to an earlier message.)"
-            for row in db.get_messages(entry.session_id):
+            for row in rows:
                 if str(row.get("platform_message_id") or "") == str(qmid):
                     original = (row.get("content") or "").strip()
                     if original:
