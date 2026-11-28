@@ -343,6 +343,36 @@ class TestObserveAndQuote:
         assert prompt.count("receipt $12") == 1
         assert "log this" in event_obj.text
 
+    async def test_quote_and_backfill_read_a_real_session_store(self, tmp_path, monkeypatch):
+        """Quote lookup and media backfill read observed rows through the core's persistence
+        interface (no ``SessionStore._db`` on current Hermes)."""
+        from gateway.config import GatewayConfig
+        from gateway.session import SessionStore
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        ad = _make_adapter()
+        store = SessionStore(tmp_path / "sessions", GatewayConfig(group_sessions_per_user=True))
+        ad._session_store = store
+        downloads = []
+
+        async def fake_download(mid, kind, file_name=""):
+            downloads.append((mid, kind, file_name))
+            return None  # nothing to attach; we only check the candidate was found
+
+        ad._bf_download = fake_download
+        src = {"type": "group", "groupId": "Cok", "userId": "Alice"}
+        await ad._handle_message_event(_msg_event(src, {
+            "type": "text", "id": "orig", "text": "receipt $12"}), authorized=True)
+        await ad._handle_message_event(_msg_event(src, {
+            "type": "file", "id": "f1", "fileName": "bill.pdf"}), authorized=True)
+        ad.handle_message.assert_not_awaited()
+        await ad._handle_message_event(_msg_event({**src, "userId": "Bob"}, {
+            "type": "text", "id": "q1", "text": "@bot log this", "quotedMessageId": "orig",
+            "mention": {"mentionees": [{"isSelf": True}]}}), authorized=True)
+        event_obj = ad.handle_message.await_args.args[0]
+        assert "receipt $12" in event_obj.reply_to_text
+        assert downloads == [("f1", "file", "bill.pdf")]
+
     async def test_quote_missing_degrades(self):
         ad = _make_adapter()
         ad._session_store = self._store_with_session(messages=[])
