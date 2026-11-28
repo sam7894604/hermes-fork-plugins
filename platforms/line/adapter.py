@@ -375,9 +375,14 @@ class LineAdapter(_base.LineAdapter):
         user_name = await self._resolve_name(chat_id, chat_type, user_id) or user_id
         chat_name = await self._resolve_chat_name(chat_id, chat_type) or chat_id
 
+        # Only authorized traffic reaches this point (every unauthorized branch above returned). Mark it so
+        # the gateway's per-sender re-check does not undo the adapter's verdict: a group whitelisted in the
+        # config-backed store admits every member, and a store-approved DM user is admitted, even though
+        # neither id is in the static ``LINE_ALLOWED_USERS`` env list. ``role_authorized`` is the gateway's
+        # adapter-verified grant (the Discord override uses it for role-based access the same way).
         source_obj = self.build_source(
             chat_id=chat_id, chat_type=chat_type, user_id=user_id, user_name=user_name, chat_name=chat_name,
-            message_id=message_id)
+            message_id=message_id, role_authorized=True)
         await self.handle_message(MessageEvent(
             text=text, message_type=_base._LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
             raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
@@ -404,6 +409,22 @@ class LineAdapter(_base.LineAdapter):
             except Exception:
                 logger.debug("LINE: whitelist store query failed", exc_info=True)
         return False
+
+    async def reauthorize_native_roles(self, source) -> bool:
+        """Fresh adapter verdict for a durable input marked ``role_authorized`` (see ``build_source`` in
+        ``_handle_message_event``).
+
+        The gateway never trusts the flag itself: before committing (and again when a queued input is
+        recovered) it asks the connector to re-check the CURRENT policy. Here that is the live whitelist —
+        env overlay + hot-reloaded store — so a group or user removed in the meantime is refused."""
+        kind = {"dm": "user", "group": "group", "room": "room"}.get(getattr(source, "chat_type", "") or "")
+        chat_id = str(getattr(source, "chat_id", "") or "")
+        if kind is None or not chat_id:
+            return False
+        line_source = {"type": kind, _base._SOURCE_KINDS[kind][0]: chat_id}
+        if getattr(source, "user_id", None):
+            line_source.setdefault("userId", str(source.user_id))
+        return self._source_authorized(line_source)
 
     def _group_requires_mention(self, chat_id: str) -> bool:
         if self._whitelist is None:
