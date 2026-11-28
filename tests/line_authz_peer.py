@@ -21,12 +21,15 @@ from shared_authority_peer import ModelPeer  # noqa: E402
 from tests.waiting import async_wait_until  # noqa: E402
 
 
-def _write_config(base_url, *, groups, users):
+def _write_config(base_url, *, groups, users, group_meta=None):
+    line = {"requires_mention": True, "whitelist": {"groups": groups, "users": users}}
+    if group_meta:
+        line["meta"] = {"groups": group_meta}
     cfg = {
         "model": {"default": "local-wire-stub", "provider": "custom", "base_url": base_url, "context_length": 256000},
         "auxiliary": {"title_generation": {"enabled": False}},
         "terminal": {"cwd": os.environ["HERMES_HOME"]},
-        "platforms": {"line": {"requires_mention": True, "whitelist": {"groups": groups, "users": users}}},
+        "platforms": {"line": line},
     }
     # JSON is valid YAML; Hermes core ships ruamel, not PyYAML.
     Path(os.environ["HERMES_HOME"], "config.yaml").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
@@ -90,25 +93,40 @@ async def probe(peer, base_url):
     results["store_dm"] = len(peer.requests)
     assert results["store_dm"] == 2, (peer.requests, adapter.deliveries)
 
-    # 3. The flag never supplies permission: once the group is removed from the store, a role-marked
+    from gateway.platforms.event import MessageEvent
+
+    async def forged_admission(identity, user_id):
+        """A role-marked input that skips the adapter's intake gate: only the durable re-check decides."""
+        forged = MessageEvent(text=f"LINE_INPUT_{identity}", message_id=identity, source=adapter.build_source(
+            chat_id="Cstore", chat_type="group", user_id=user_id, role_authorized=True))
+        with native_callback(runner, forged, Path(os.environ["HERMES_HOME"]), None):
+            try:
+                await authority.admit_native(forged)
+            except AuthorityRefusal as exc:
+                return exc.reason
+        return "admitted"
+
+    # 3. Members-only group: a non-member's role-marked input is refused at the durable commit, while a
+    #    listed member is still admitted through intake.
+    _write_config(base_url, groups=["Cstore"], users=["Ufriend"],
+                  group_meta={"Cstore": {"mode": "members", "members": ["Ufriend"]}})
+    results["non_member"] = await forged_admission("non-member", "Ustranger")
+    assert results["non_member"] == "permission_denied", results
+    await send(group("listed-member"))
+    assert len(peer.requests) == 3, (peer.requests, adapter.deliveries)
+    await send(group("stranger-at-intake", user_id="Ustranger"))
+    assert len(peer.requests) == 3, peer.requests
+
+    # 4. The flag never supplies permission: once the group is removed from the store, a role-marked
     #    input is refused at the durable commit even though it bypasses the adapter's intake gate.
     _write_config(base_url, groups=[], users=["Ufriend"])
-    from gateway.platforms.event import MessageEvent
-    forged = MessageEvent(text="LINE_INPUT_revoked", message_id="revoked", source=adapter.build_source(
-        chat_id="Cstore", chat_type="group", user_id="Ufriend", role_authorized=True))
-    with native_callback(runner, forged, Path(os.environ["HERMES_HOME"]), None):
-        try:
-            await authority.admit_native(forged)
-        except AuthorityRefusal as exc:
-            results["revoked"] = exc.reason
-        else:
-            raise AssertionError("a group removed from the whitelist was durably admitted")
+    results["revoked"] = await forged_admission("revoked", "Ufriend")
     assert results["revoked"] == "permission_denied", results
-    assert len(peer.requests) == 2
+    assert len(peer.requests) == 3
 
-    # 4. And the removed group's members are dropped at intake.
+    # 5. And the removed group's members are dropped at intake.
     await send(group("after-removal"))
-    assert len(peer.requests) == 2, peer.requests
+    assert len(peer.requests) == 3, peer.requests
     print(json.dumps(results), flush=True)
 
 

@@ -624,3 +624,57 @@ def test_notify_unauthorized_no_target_returns_false(monkeypatch):
         )
     )
     assert ok is False
+
+
+# ---------------------------------------------------------------------------
+# per-chat member mode
+# ---------------------------------------------------------------------------
+def test_member_mode_defaults_to_whole_chat():
+    store, _ = make_store({"whitelist": {"groups": ["Cg"]}})
+    assert store.chat_mode("group", "Cg") == "all"
+    assert store.member_may_talk("group", "Cg", "Uanyone") is True
+    assert store.member_may_talk("group", "Cg", None) is True  # LINE may omit userId
+
+
+def test_member_mode_restricts_to_listed_and_admins():
+    store, _ = make_store({"whitelist": {"groups": ["Cg"]}, "admins": ["Uboss"],
+                           "card_admins": {"line": ["Uhelper"]}})
+    assert store.add_chat_members("group", "Cg", ["Ua", "Ua", " Ub "], added_by="Uboss") == ["Ua", "Ub"]
+    assert store.chat_mode("group", "Cg") == "members"
+    assert store.member_may_talk("group", "Cg", "Ua") is True
+    assert store.member_may_talk("group", "Cg", "Uboss") is True
+    assert store.member_may_talk("group", "Cg", "Uhelper") is True
+    assert store.member_may_talk("group", "Cg", "Ux") is False
+    assert store.member_may_talk("group", "Cg", None) is False
+
+
+def test_emptied_member_list_never_falls_back_to_everyone():
+    store, _ = make_store({"whitelist": {"groups": ["Cg"]}})
+    store.add_chat_members("group", "Cg", ["Ua"])
+    assert store.remove_chat_members("group", "Cg", ["Ua"]) == []
+    assert store.chat_mode("group", "Cg") == "members"
+    assert store.member_may_talk("group", "Cg", "Ua") is False
+
+
+def test_open_chat_keeps_list_for_later():
+    store, _ = make_store({"whitelist": {"groups": ["Cg"]}})
+    store.add_chat_members("group", "Cg", ["Ua"])
+    store.open_chat("group", "Cg")
+    assert store.member_may_talk("group", "Cg", "Ux") is True
+    assert store.chat_members("group", "Cg") == ["Ua"]
+
+
+def test_remove_clears_member_mode_so_reapproval_starts_open():
+    store, _ = make_store({"whitelist": {"groups": ["Cg"]}})
+    store.add_chat_members("group", "Cg", ["Ua"])
+    assert store.remove("group", "Cg") is True
+    store.add("group", "Cg", added_by="card")
+    assert store.chat_mode("group", "Cg") == "all"
+    assert store.chat_members("group", "Cg") == []
+
+
+def test_member_mode_is_not_available_for_dm():
+    store, _ = make_store({})
+    with pytest.raises(WhitelistError):
+        store.add_chat_members("dm", "Ua", ["Ub"])
+    assert store.member_may_talk("dm", "Ua", "Ux") is True  # not a member-scoped chat

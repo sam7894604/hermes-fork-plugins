@@ -60,6 +60,10 @@ def _infer_scope_from_id(source_id: str) -> str:
     """Best-effort scope from a LINE id prefix; '' if unrecognised."""
     return _ID_PREFIX_TO_SCOPE.get((source_id or "")[:1].upper(), "")
 
+_MEMBER_SCOPES = frozenset({"group", "room"})
+_MODE_ALL = "all"
+_MODE_MEMBERS = "members"
+
 _DEFAULT_RETENTION_DAYS = 3
 _DEFAULT_REQUIRES_MENTION = True
 
@@ -364,7 +368,87 @@ class WhitelistStore:
             return False
         wl[list_key] = [x for x in current if x != source_id]
         self._write_field("whitelist", wl)
+        # A later re-approval must start from "whole chat", not silently revive an old member list.
+        if scope in _MEMBER_SCOPES:
+            self._update_chat_meta(scope, source_id, lambda e: [e.pop(k, None) for k in ("mode", "members")])
         return True
+
+    # ------------------------------------------------------------------
+    # per-chat member mode (groups / rooms)
+    # ------------------------------------------------------------------
+    # meta.<groups|rooms>[id].mode: "all" (default — every member may talk) | "members" (only the ids in
+    # meta.<...>[id].members, plus admins). The mode is explicit so an emptied member list never falls
+    # back to "everyone": a "members" chat with no members admits admins only.
+    def _chat_meta(self, scope: str, chat_id: str) -> Dict[str, Any]:
+        bucket = self._as_dict(self._meta().get(_SCOPE_TO_METAKEY[scope]))
+        return self._as_dict(bucket.get(chat_id))
+
+    def _update_chat_meta(self, scope: str, chat_id: str, mutate: Callable[[Dict[str, Any]], Any]) -> None:
+        meta = self._meta()
+        meta_key = _SCOPE_TO_METAKEY[scope]
+        bucket = self._as_dict(meta.get(meta_key))
+        entry = self._as_dict(bucket.get(chat_id))
+        mutate(entry)
+        bucket[chat_id] = entry
+        meta[meta_key] = bucket
+        self._write_field("meta", meta)
+
+    def chat_mode(self, scope: str, chat_id: str) -> str:
+        """``"members"`` when the chat is restricted to listed members, else ``"all"``."""
+        if scope not in _MEMBER_SCOPES:
+            return _MODE_ALL
+        return _MODE_MEMBERS if self._chat_meta(scope, chat_id).get("mode") == _MODE_MEMBERS else _MODE_ALL
+
+    def chat_members(self, scope: str, chat_id: str) -> list:
+        if scope not in _MEMBER_SCOPES:
+            return []
+        return [str(m) for m in self._as_list(self._chat_meta(scope, chat_id).get("members"))]
+
+    def member_may_talk(self, scope: str, chat_id: str, user_id: Optional[str]) -> bool:
+        """Whether ``user_id`` may trigger the agent in an (already authorized) group/room.
+
+        ``"all"`` mode admits everyone, including senders LINE gave no userId. ``"members"`` mode needs a
+        real userId that is listed or belongs to an admin — a missing id is never admitted."""
+        if self.chat_mode(scope, chat_id) == _MODE_ALL:
+            return True
+        if not user_id:
+            return False
+        return user_id in self.chat_members(scope, chat_id) or self.is_card_admin("line", user_id)
+
+    def add_chat_members(self, scope: str, chat_id: str, user_ids: list, *, added_by: str = "") -> list:
+        """Switch the chat to ``"members"`` mode and add ``user_ids``. Returns the resulting member list."""
+        if scope not in _MEMBER_SCOPES:
+            raise WhitelistError(f"member mode is not available for scope {scope!r}")
+        ids = [str(u).strip() for u in (user_ids or []) if str(u).strip()]
+
+        def mutate(entry: Dict[str, Any]) -> None:
+            members = [str(m) for m in self._as_list(entry.get("members"))]
+            for u in ids:
+                if u not in members:
+                    members.append(u)
+            entry["mode"] = _MODE_MEMBERS
+            entry["members"] = members
+            if added_by:
+                entry["members_updated_by"] = added_by
+            entry["members_updated_at"] = time.time()
+
+        self._update_chat_meta(scope, chat_id, mutate)
+        return self.chat_members(scope, chat_id)
+
+    def remove_chat_members(self, scope: str, chat_id: str, user_ids: list) -> list:
+        """Drop ``user_ids`` from the member list (the mode stays as it is). Returns the remaining list."""
+        if scope not in _MEMBER_SCOPES:
+            raise WhitelistError(f"member mode is not available for scope {scope!r}")
+        drop = {str(u) for u in (user_ids or [])}
+        self._update_chat_meta(scope, chat_id, lambda e: e.__setitem__(
+            "members", [str(m) for m in self._as_list(e.get("members")) if str(m) not in drop]))
+        return self.chat_members(scope, chat_id)
+
+    def open_chat(self, scope: str, chat_id: str) -> None:
+        """Back to ``"all"`` mode. The member list is kept so it can be re-applied later."""
+        if scope not in _MEMBER_SCOPES:
+            raise WhitelistError(f"member mode is not available for scope {scope!r}")
+        self._update_chat_meta(scope, chat_id, lambda e: e.__setitem__("mode", _MODE_ALL))
 
     # ------------------------------------------------------------------
     # unauthorized dedup / throttle (§2.6)

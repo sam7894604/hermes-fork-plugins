@@ -316,6 +316,13 @@ class LineAdapter(_base.LineAdapter):
                         chat_id=chat_id, chat_type=chat_type, user_id=user_id, reply_token=reply_token,
                         attempt_text="", dm=False)
                 return
+            if not self._member_may_talk(chat_type, chat_id, source.get("userId")):
+                # Group restricted to listed members and this sender is not one of them: their messages
+                # stay passive context (so the bot still sees the whole conversation), never a trigger.
+                await self._observe_record(
+                    source=source, chat_id=chat_id, chat_type=chat_type, user_id=user_id, msg=msg,
+                    msg_type=msg_type, message_id=message_id)
+                return
             requires_mention = self._group_requires_mention(chat_id)
             if requires_mention and self._bot_user_id is None:
                 # FAIL-OPEN: matching LINE mentionees needs our own bot userId (GET /v2/bot/info at connect).
@@ -426,7 +433,30 @@ class LineAdapter(_base.LineAdapter):
         line_source = {"type": kind, _base._SOURCE_KINDS[kind][0]: chat_id}
         if getattr(source, "user_id", None):
             line_source.setdefault("userId", str(source.user_id))
-        return self._source_authorized(line_source)
+        return self._sender_may_trigger(line_source)
+
+    def _member_may_talk(self, chat_type: str, chat_id: str, raw_user_id: Optional[str]) -> bool:
+        """Member-mode check for an already authorized group/room (``"all"`` mode → True).
+
+        ``raw_user_id`` must be LINE's own ``source.userId`` — never the chat-id fallback the message
+        handler uses for display — so a sender LINE did not identify is refused in ``"members"`` mode."""
+        if chat_type not in {"group", "room"} or self._whitelist is None:
+            return True
+        try:
+            return bool(self._whitelist.member_may_talk(chat_type, chat_id, raw_user_id or None))
+        except Exception:
+            logger.warning("LINE: member-mode lookup failed; refusing %s in %s", raw_user_id, chat_id,
+                           exc_info=True)
+            return False
+
+    def _sender_may_trigger(self, source: Dict[str, Any]) -> bool:
+        """THE trigger verdict: the chat is whitelisted (env or store) AND, in a group/room restricted to
+        listed members, the sender is one of them (or an admin). Intake and the gateway's durable
+        re-check (``reauthorize_native_roles``) both use this, so they can never disagree."""
+        if not self._source_authorized(source):
+            return False
+        chat_id, chat_type = _base._resolve_chat(source)
+        return self._member_may_talk(chat_type, chat_id, source.get("userId"))
 
     def _group_requires_mention(self, chat_id: str) -> bool:
         if self._whitelist is None:
